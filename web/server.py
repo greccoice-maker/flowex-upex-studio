@@ -30,6 +30,15 @@ from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
+from auth import (
+    AuthError,
+    AuthStore,
+    google_client_id,
+    public_profile,
+    send_verification_email,
+    smtp_configured,
+    verify_google_id_token,
+)
 from memory import ConversationMemoryManager, LongTermMemoryStore
 from model import BASE_MODEL, UpexModel
 from quota import DailyTokenQuotaManager, QuotaReservation, sanitize_id
@@ -49,6 +58,27 @@ class ChatRequest(BaseModel):
     max_new_tokens: int = Field(default=512, ge=16, le=4096)
     temperature: float = Field(default=0.2, ge=0.0, le=1.5)
     top_p: float = Field(default=0.92, gt=0.0, le=1.0)
+    # Сессионный токен (альтернатива заголовку Authorization: Bearer).
+    # Если передан — квота и история считаются по аккаунту, а не по устройству.
+    auth_token: Optional[str] = Field(default=None, max_length=2048)
+
+
+class GoogleAuthRequest(BaseModel):
+    id_token: str = Field(..., min_length=1, max_length=8192)
+
+
+class EmailStartRequest(BaseModel):
+    email: str = Field(..., min_length=3, max_length=254)
+
+
+class EmailVerifyRequest(BaseModel):
+    email: str = Field(..., min_length=3, max_length=254)
+    code: str = Field(..., min_length=6, max_length=6)
+
+
+class ProfileRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=100)
+    birthdate: str = Field(..., min_length=10, max_length=10)  # ГГГГ-ММ-ДД
 
 
 class SessionActionRequest(BaseModel):
@@ -307,6 +337,7 @@ def create_app(
     model = UpexModel(base_model=base_model, adapter_dir=adapter_dir)
     quota_mgr = DailyTokenQuotaManager(daily_limit=daily_token_limit, storage_dir=str(Path(data_dir) / "quotas"))
     service = UpexWebService(model=model, quota_mgr=quota_mgr, data_dir=data_dir)
+    auth_store = AuthStore(data_dir=data_dir)
     limiter = SlidingWindowRateLimiter(max_requests=rate_limit_per_min, window_sec=60.0)
 
     if load_model:
@@ -332,6 +363,94 @@ def create_app(
         if not limiter.allow(client_ip):
             raise HTTPException(status_code=429, detail="Превышен лимит частоты запросов. Повторите позже.")
 
+    def _bearer_token(request: Request) -> Optional[str]:
+        auth = request.headers.get("authorization", "")
+        if auth.lower().startswith("bearer "):
+            return auth[7:].strip() or None
+        return None
+
+    def _auth_user(request: Request, body_token: Optional[str] = None):
+        """Пользователь по сессионному токену (заголовок Bearer или поле тела).
+
+        Токена нет -> None (анонимный режим, как раньше, по cookie устройства).
+        Токен есть, но невалиден -> HTTP 401.
+        """
+        token = _bearer_token(request) or (body_token.strip() if body_token else None)
+        if not token:
+            return None
+        try:
+            return auth_store.verify_session_token(token)
+        except AuthError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail)
+
+    def _auth_response(user) -> Dict[str, object]:
+        return {
+            "token": auth_store.issue_session_token(user),
+            "token_type": "Bearer",
+            "expires_in_days": 30,
+            "user": public_profile(user),
+        }
+
+    # -- регистрация / вход -------------------------------------------------
+    @app.post("/v1/auth/google")
+    async def auth_google(req: GoogleAuthRequest) -> Dict[str, object]:
+        try:
+            info = verify_google_id_token(req.id_token)
+            user, is_new = auth_store.get_or_create_google_user(
+                google_sub=info["sub"], email=info["email"], name=info["name"]
+            )
+        except AuthError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail)
+        resp = _auth_response(user)
+        resp["is_new"] = is_new
+        return resp
+
+    @app.post("/v1/auth/email/start")
+    async def auth_email_start(req: EmailStartRequest) -> Dict[str, object]:
+        # SMTP не настроен — честно 503, а не вид, что код отправлен.
+        if not smtp_configured():
+            raise HTTPException(
+                status_code=503,
+                detail="Почта не настроена: задайте SMTP_HOST и SMTP_FROM (см. .env.example).",
+            )
+        try:
+            code = auth_store.issue_email_code(req.email)
+        except AuthError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail)
+        try:
+            send_verification_email(req.email.strip().lower(), code)
+        except AuthError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail)
+        return {"status": "code_sent", "email": req.email.strip().lower(), "expires_in_minutes": 10}
+
+    @app.post("/v1/auth/email/verify")
+    async def auth_email_verify(req: EmailVerifyRequest) -> Dict[str, object]:
+        try:
+            user, is_new = auth_store.verify_email_code(req.email, req.code)
+        except AuthError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail)
+        resp = _auth_response(user)
+        resp["is_new"] = is_new
+        return resp
+
+    @app.post("/v1/auth/profile")
+    async def auth_profile(req: ProfileRequest, request: Request) -> Dict[str, object]:
+        user = _auth_user(request)
+        if user is None:
+            raise HTTPException(status_code=401, detail="Нужен токен сессии (Authorization: Bearer <token>).")
+        try:
+            updated = auth_store.update_profile(int(user["id"]), req.name, req.birthdate)
+        except AuthError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail)
+        return {"user": public_profile(updated)}
+
+    @app.get("/v1/auth/me")
+    async def auth_me(request: Request) -> Dict[str, object]:
+        user = _auth_user(request)
+        if user is None:
+            raise HTTPException(status_code=401, detail="Нужен токен сессии (Authorization: Bearer <token>).")
+        return {"user": public_profile(user)}
+
     @app.get("/", response_class=HTMLResponse)
     async def index(request: Request) -> HTMLResponse:
         _, new_cookie = _resolve_client_identity(request)
@@ -350,20 +469,44 @@ def create_app(
             "adapter_loaded": model.adapter_loaded,
             "device": model.device,
             "daily_token_limit": quota_mgr.daily_limit,
+            "auth": {
+                "google_configured": bool(google_client_id()),
+                "smtp_configured": smtp_configured(),
+            },
         }
 
     @app.get("/v1/quota")
     async def get_quota(request: Request, response: Response, user_id: str = "default_user") -> Dict[str, object]:
-        keys, new_cookie = _resolve_client_identity(request, user_id=user_id)
+        auth_user = _auth_user(request)
+        # С токеном — квота по аккаунту (user_<id>); без токена — как раньше,
+        # по cookie устройства + user_id из запроса.
+        effective_user_id = f"user_{auth_user['id']}" if auth_user is not None else user_id
+        keys, new_cookie = _resolve_client_identity(request, user_id=effective_user_id)
         _attach_cookie(response, new_cookie)
-        return quota_mgr.to_dict(keys)
+        status = quota_mgr.to_dict(keys)
+        if auth_user is not None:
+            status["user"] = public_profile(auth_user)
+        return status
 
     @app.post("/v1/chat")
     async def chat_sync(req: ChatRequest, request: Request, response: Response) -> Dict[str, object]:
         _check_rate_limit(request)
+        auth_user = _auth_user(request, body_token=req.auth_token)
+        if auth_user is not None:
+            # Квота, память и история — по аккаунту; префикс исключает
+            # пересечение session_id между разными пользователями.
+            req.user_id = f"user_{auth_user['id']}"
+            req.session_id = f"u{auth_user['id']}_{req.session_id}"
         keys, new_cookie = _resolve_client_identity(request, user_id=req.user_id)
         _attach_cookie(response, new_cookie)
-        return await asyncio.to_thread(service.run_chat, req, keys)
+        used_before = quota_mgr.get_status(keys).used_tokens
+        result = await asyncio.to_thread(service.run_chat, req, keys)
+        if auth_user is not None and isinstance(result, dict):
+            quota_after = result.get("quota") or {}
+            spent = int(quota_after.get("used_tokens", used_before)) - used_before
+            auth_store.add_quota_used(int(auth_user["id"]), max(0, spent))
+            result["user"] = public_profile(auth_store.get_user_by_id(int(auth_user["id"])))
+        return result
 
     @app.post("/v1/session/reset")
     async def session_reset(req: SessionActionRequest) -> Dict[str, str]:

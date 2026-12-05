@@ -1,0 +1,16 @@
+# flowex / upex 2.5 — веб-студия
+# Установка: pip install -r requirements.txt
+# Для работы нужен GPU с ~16 ГБ VRAM (Colab T4 подходит) и ~8 ГБ весов базы.
+#
+# Версии зафиксированы границами: transformers ограничен <5, потому что
+# в transformers 5.x ломается совместимость (проверено на проекте:
+# LoRA-обучение требовало правок под 5.x). Остальные пакеты — в пределах
+# мажорных версий, совместимых с torch 2.x / transformers 4.x.
+torch>=2.4
+transformers>=4.44,<5
+accelerate>=0.33,<1
+bitsandbytes>=0.43,<1
+peft>=0.12,<1
+fastapi>=0.110,<1
+uvicorn>=0.29,<1
+pydantic>=2.0,<3
